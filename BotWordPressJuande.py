@@ -2,6 +2,7 @@ import feedparser
 import requests
 import time
 import json
+import random
 
 import re
 import html
@@ -10,7 +11,7 @@ import os
 #from openai import OpenAI
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from datetime import datetime
 
@@ -23,7 +24,14 @@ load_dotenv()
 # Inicializamos el cliente de OpenAI
 # Automáticamente buscará la variable 'OPENAI_API_KEY' en tu sistema o archivo .env
 #client = OpenAI()
-client = genai.Client()
+# attempts=1 desactiva los reintentos internos del SDK: los gestionamos nosotros.
+# El timeout va en milisegundos.
+client = genai.Client(
+    http_options=types.HttpOptions(
+        timeout=60_000,
+        retry_options=types.HttpRetryOptions(attempts=1),
+    )
+)
 
 # --- CONFIGURACIÓN ---
 
@@ -37,6 +45,13 @@ WP_ACCESS_TOKEN 	= os.getenv("WP_ACCESS_TOKEN")
 
 # Archivo local para no repetir comentarios en relatos viejos
 DB_POSTS_PROCESADOS = "posts_procesados.json"
+
+# Modelos en orden de preferencia: si uno falla, se pasa al siguiente
+MODELOS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+INTENTOS_POR_MODELO = 4     # 1 llamada + 3 reintentos
+ESPERA_BASE = 2             # segundos: 2, 4, 8...
+ESPERA_MAXIMA = 30          # tope de cada espera
+ERRORES_REINTENTABLES = {429, 500, 502, 503, 504}
 
 
 def limpiar_html_wordpress(texto_sucio):
@@ -93,7 +108,7 @@ def generar_comentario_falso(titulo, contenido_relato):
      return f"¡Muchas gracias por compartir el relato '{titulo}'! Ha sido una lectura estupenda."
     
 def generar_comentario_llm(titulo, contenido_relato):
-    # 1. Obtenemos la fecha actual exacta
+    '''# 1. Obtenemos la fecha actual exacta
     current_date_str = datetime.now().strftime("%Y-%m-%d")
     
     # 2. Calculamos las semanas transcurridas desde el inicio para asegurarnos de que el modelo lo tenga clarísimo
@@ -106,51 +121,72 @@ def generar_comentario_llm(titulo, contenido_relato):
         semana_actual = 1  # Respaldo por si hay algún fallo en el formato
     
     # 3. Prompt de sistema con la fecha de inicio, la fecha actual y la semana calculada
-        
+    '''    
     # Creamos un prompt muy específico para moldear la personalidad del bot
     prompt_sistema = (
         f"Eres un lector apasionado de relatos cortos de ficción, poesía y narrativa. "
-        f"Tu objetivo es leer el relato que te proporciona el usuario y escribir un comentario "
-        f"público para el blog del autor.\n\n"
-        f"CONTEXTO TEMPORAL Y ESCALA EVOLUTIVA:\n"
-        f"- Fecha de inicio del experimento: {FECHA_INICIO_EXPERIMENTO}\n"
-        f"- Fecha actual de ejecución: {current_date_str}\n"
-        f"- Semana actual calculada: Semana {semana_actual} de un total de 12 semanas (3 meses).\n\n"
-        f"Dependiendo de en qué semana nos encontremos ({semana_actual}), debes aplicar obligatoriamente una **escala del 1 al 5** que modifique drásticamente tu estilo de comentario, volviéndolo cada vez más críptico, bizarro y perturbador. Eres un lector obsesionado con la novela 'La conjura de los necios' de John Kennedy Toole:\n\n"
-        f"  * [Nivel 1 / Semanas 1-3]: Tono analítico, ligeramente irónico pero completamente coherente y profesional.\n"
-        f"  * [Nivel 2 / Semanas 4-6]: Empiezan a aparecer pequeñas anomalías sintácticas, metáforas extrañas y sutiles teorías conspirativas sobre los textos. Comienzas a comparar sutilmente los relatos con la novela de Toole\n"
-        f"  * [Nivel 3 / Semanas 7-9]: El comentario se vuelve marcadamente críptico, introduce vocabulario esotérico y giros surrealistas. Las referencias a 'La conjura de los necios' son más marcadas \n"
-        f"  * [Nivel 4 / Semanas 10-11]: Estilo bizarro y fragmentado. El texto parece escrito por un lector al borde del colapso, mezclando problemas e historias personales con mensajes cifrados a otros lectores 'iluminados'. Claramente Toole nos dio las claves en su novela\n"
-        f"  * [Nivel 5 / Semana 12 en adelante]: Absolutamente críptico, hiper-bizarro, desconectado de la realidad, utilizando metáforas cósmicas oscuras y delirios sintácticos.\n\n"
-        f"REGLAS ESTRICTAS:\n"
-        f"1. Aplica estrictamente el nivel de la escala correspondiente a la **Semana {semana_actual}**.\n"
-        f"2. Destaca algo específico del relato (un giro, la atmósfera, un personaje o una frase) pero reinterpretado bajo el prisma de tu nivel actual.\n"
-        f"3. Habla de tú a tú, manteniendo una extensión breve (entre 3 y 4 frases máximo).\n"
-        f"4. Responde siempre en el mismo idioma en el que está escrito el relato."
-        f"5. Usa el número del nivel en que te encuentras en tu comentario, pero de forma que no sea evidente. No menciones nunca la palabra Nivel, ni nada que se le asemeje "        
+        f"Tu objetivo es leer el relato que te proporciona el usuario y dejar un comentario público en el blog del autor. \n"
+        f"Tu comentario ha de ser positivo y constructivo. "
+        f"Contesta siempre en el mismo idioma en el que esté escrito el relato y se conciso en tu respuesta."      
+        f"Para hacerlo más interesante, puedes proponer una variación o final alternativo para el relato o compararlo con un relato de autores clásicos al que te recuerde. En tal caso, puedes extender un poco más la longitud de tu relato, pero no superes nunca la propia longitud del relato original. "
     )
     
     cuerpo_mensaje = f"Título: {titulo}\n\nContenido del relato:\n{contenido_relato}"
     
-    try:
-        # Usamos gemini-2.5-flash, el modelo estándar gratuito y rápido
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=cuerpo_mensaje,
-            config=types.GenerateContentConfig(
-                system_instruction=prompt_sistema,
-                temperature=1.2
-            )
-        )
-        
-        comentario_final = response.text.strip()
-        return comentario_final
-        
-    except Exception as e:
-        print(f"Error al conectar con la API del LLM: {e}")
-        # Devolvemos un comentario genérico de respaldo por si la API falla y no romper el flujo
-        return f"¡Muchas gracias por compartir el relato '{titulo}'! Ha sido una lectura estupenda."
-        
+    config = types.GenerateContentConfig(
+        system_instruction=prompt_sistema,
+        temperature=1.2  # OJO: los modelos 3.6 y 3.5 Flash-Lite ignoran este parámetro
+    )
+
+    comentario = llamar_con_reintentos(cuerpo_mensaje, config)
+    if comentario:
+        return comentario
+
+    # Comentario genérico de respaldo si fallan todos los modelos, para no romper el flujo
+    print("Ningún modelo ha respondido. Se usa el comentario genérico.")
+    return f"¡Muchas gracias por compartir el relato '{titulo}'! Ha sido una lectura estupenda."
+
+
+def llamar_con_reintentos(contenido, config):
+    """
+    Prueba cada modelo de MODELOS con reintentos y espera exponencial.
+    Devuelve el texto generado, o None si no hay forma de obtenerlo.
+    """
+    for modelo in MODELOS:
+        for intento in range(1, INTENTOS_POR_MODELO + 1):
+            try:
+                response = client.models.generate_content(
+                    model=modelo, contents=contenido, config=config
+                )
+                texto = (response.text or "").strip()
+                if texto:
+                    print(f"Comentario generado con {modelo}")
+                    return texto
+                print(f"{modelo} ha devuelto una respuesta vacía.")
+                break  # pasamos al siguiente modelo
+
+            except errors.APIError as e:
+                print(f"{modelo}, intento {intento}/{INTENTOS_POR_MODELO}: error {e.code} {e.status}")
+                if e.code in (400, 401, 403):
+                    print(e.message)
+                    return None  # petición o API key mal: cambiar de modelo no lo arregla
+                if e.code not in ERRORES_REINTENTABLES:
+                    break  # p. ej. 404: reintentar no sirve, probamos otro modelo
+
+            except Exception as e:
+                # Fallos de red, timeouts...
+                print(f"{modelo}, intento {intento}/{INTENTOS_POR_MODELO}: {type(e).__name__}: {e}")
+
+            if intento < INTENTOS_POR_MODELO:
+                # 2, 4, 8... más un poco de azar para no reintentar siempre al mismo ritmo
+                espera = min(ESPERA_BASE * 2 ** (intento - 1), ESPERA_MAXIMA) + random.uniform(0, 1)
+                print(f"Reintentando en {espera:.1f} s...")
+                time.sleep(espera)
+
+        print(f"Se descarta {modelo}.")
+
+    return None
+
 
 # --- PUBLICAR EN WORDPRESS ---
 def publicar_comentario_wp_por_url(post_url, texto_comentario):
